@@ -5,6 +5,7 @@ export type ShapeType = "CUBE" | "BARRIER_WIDE" | "PILLAR_TALL" | "DIAMOND" | "W
 
 export interface BoxObstacle {
     id: string;
+    playerId: string;
     shape: ShapeType;
     x: number;      // Center X offset (-0.7 to 0.7 for edge-to-edge coverage)
     y: number;      // Center Y offset (-0.7 to 0.7 for top-to-bottom coverage)
@@ -30,7 +31,7 @@ const hitCooldowns: Record<string, number> = {};
 
 const COLOR_PALETTE = ["#00f3ff", "#ff0055", "#ffe600", "#a855f7", "#00ff66", "#ff7700"];
 
-function createSingleObstacle(speedMultiplier: number): BoxObstacle {
+function createSingleObstacle(speedMultiplier: number, playerId: string): BoxObstacle {
     const shapes: ShapeType[] = [
         "CUBE",
         "BARRIER_WIDE",
@@ -94,6 +95,7 @@ function createSingleObstacle(speedMultiplier: number): BoxObstacle {
 
     return {
         id: Math.random().toString(36).substring(2, 9),
+        playerId,
         shape: chosenShape,
         x,
         y,
@@ -144,8 +146,12 @@ export function registerBoxDodgeHandlers(io: Server, socket: Socket, rooms: Reco
                 if (gameStates[roomCode]) {
                     gameStates[roomCode].status = "PLAYING";
                     gameStates[roomCode].gameStartTime = Date.now();
-                    // EXACTLY 1 OBSTACLE AT A TIME
-                    gameStates[roomCode].boxes = [createSingleObstacle(1.0)];
+
+                    // Generate exactly one random obstacle PER player
+                    gameStates[roomCode].boxes = room.players.map((p) =>
+                        createSingleObstacle(1.0, p.id)
+                    );
+
                     io.to(roomCode).emit("dodge_state_sync", gameStates[roomCode]);
                 }
             }
@@ -166,18 +172,13 @@ export function registerBoxDodgeHandlers(io: Server, socket: Socket, rooms: Reco
                 }
             });
 
-            // Replace obstacle as soon as it reaches depth boundary
+            // Replace obstacle as soon as it reaches depth boundary, keeping it assigned to the same player
             gameState.boxes = boxes.map((box) => {
                 if (box.z <= 0.0) {
-                    return createSingleObstacle(gameState.speedMultiplier);
+                    return createSingleObstacle(gameState.speedMultiplier, box.playerId);
                 }
                 return box;
             });
-
-            // Ensure count stays locked to strictly 1 active obstacle
-            if (gameState.boxes.length > 1) {
-                gameState.boxes = [gameState.boxes[0]];
-            }
 
             io.to(roomCode).emit("dodge_state_sync", gameState);
         }
@@ -197,8 +198,13 @@ export function registerBoxDodgeHandlers(io: Server, socket: Socket, rooms: Reco
         // Deduct 1 life
         gameState.lives[playerId] = Math.max(0, (gameState.lives[playerId] ?? 3) - 1);
 
-        // Respawn next shape immediately on collision hit
-        gameState.boxes = [createSingleObstacle(gameState.speedMultiplier)];
+        // Respawn ONLY the specific player's shape immediately on collision hit
+        gameState.boxes = gameState.boxes.map(box => {
+            if (box.playerId === playerId) {
+                return createSingleObstacle(gameState.speedMultiplier, playerId);
+            }
+            return box;
+        });
 
         // Check overall elimination
         const allDead = Object.values(gameState.lives).every((lives) => lives <= 0);

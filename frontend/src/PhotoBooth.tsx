@@ -19,13 +19,6 @@ interface Props {
     myId: string;
 }
 
-const PRESET_BACKGROUNDS = [
-    { label: "Beach Sunset", url: "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=1200&q=80" },
-    { label: "Cozy Coffee", url: "https://images.unsplash.com/photo-1501339847302-ac426a4a7cbb?w=1200&q=80" },
-    { label: "Cyberpunk", url: "https://images.unsplash.com/photo-1519501025264-65ba15a82390?w=1200&q=80" },
-    { label: "Outer Space", url: "https://images.unsplash.com/photo-1451187580459-43490279c0fa?w=1200&q=80" },
-];
-
 export default function PhotoBooth({ room, myId: _myId }: Props) {
     const localVideoRef = useRef<HTMLVideoElement | null>(null);
     const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -41,7 +34,7 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
     const localStreamRef = useRef<MediaStream | null>(null);
     const segmenterRef = useRef<ImageSegmenter | null>(null);
 
-    const [selectedBg, setSelectedBg] = useState<string>(PRESET_BACKGROUNDS[0].url);
+    const [selectedBg, setSelectedBg] = useState<string>("#f3e8ff");
     const [bgImageObj, setBgImageObj] = useState<HTMLImageElement | null>(null);
     const [countdown, setCountdown] = useState<number | null>(null);
     const [capturedPhotos, setCapturedPhotos] = useState<string[]>([]);
@@ -82,12 +75,16 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
         };
     }, []);
 
-    // 2. Preload Shared Background Image
+    // 2. Load Shared Background (Image or Solid Color)
     useEffect(() => {
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        img.src = selectedBg;
-        img.onload = () => setBgImageObj(img);
+        if (selectedBg.startsWith("#")) {
+            setBgImageObj(null);
+        } else {
+            const img = new Image();
+            img.crossOrigin = "anonymous";
+            img.src = selectedBg;
+            img.onload = () => setBgImageObj(img);
+        }
     }, [selectedBg]);
 
     // 3. WebRTC Call & Stream Setup
@@ -97,7 +94,7 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
         async function initCall() {
             try {
                 const stream = await navigator.mediaDevices.getUserMedia({
-                    video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+                    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
                     audio: true,
                 });
                 localStreamRef.current = stream;
@@ -331,7 +328,7 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
             if (bgImageObj) {
                 drawAspectCover(ctx, bgImageObj, canvas.width, canvas.height);
             } else {
-                ctx.fillStyle = "#f3e8ff";
+                ctx.fillStyle = selectedBg.startsWith("#") ? selectedBg : "#f3e8ff";
                 ctx.fillRect(0, 0, canvas.width, canvas.height);
             }
 
@@ -376,23 +373,28 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
         return () => {
             cancelAnimationFrame(animationFrameId);
         };
-    }, [bgImageObj, isSegmenterReady]);
+    }, [bgImageObj, selectedBg, isSegmenterReady]);
 
-    // Function to capture current canvas frame and add to photostrip
-    const captureCurrentCanvasToStrip = () => {
+    // Compress canvas heavily to prevent Socket.io limits from dropping the payload
+    const getCompressedSnapshot = () => {
         const canvas = mainCanvasRef.current;
-        if (!canvas) return;
+        if (!canvas) return null;
 
-        const snapshotDataUrl = canvas.toDataURL("image/png");
+        const smallCanvas = document.createElement("canvas");
+        smallCanvas.width = 360;
+        smallCanvas.height = 202; // matching strip dimensions
+        const ctx = smallCanvas.getContext("2d");
+        if (!ctx) return null;
 
-        setCapturedPhotos((prev) => {
-            if (prev.length >= 3) {
-                return [...prev.slice(1), snapshotDataUrl];
-            }
-            return [...prev, snapshotDataUrl];
-        });
+        ctx.drawImage(canvas, 0, 0, 360, 202);
+        return smallCanvas.toDataURL("image/jpeg", 0.8);
+    };
 
-        socket.emit("photobooth_add_strip_frame", { roomCode: room.code, frameUrl: snapshotDataUrl });
+    const captureCurrentCanvasToStrip = () => {
+        const snapUrl = getCompressedSnapshot();
+        if (!snapUrl) return;
+
+        socket.emit("photobooth_add_strip_frame", { roomCode: room.code, frameUrl: snapUrl });
     };
 
     // 5. Synchronized Realtime Photostrip Sequence & Socket Events
@@ -411,8 +413,6 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
 
         const handleSequenceStarted = () => {
             setCapturedPhotos([]);
-            socket.emit("photobooth_clear_strip", { roomCode: room.code });
-
             let photoCount = 0;
 
             const runCaptureCycle = () => {
@@ -432,9 +432,12 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
                         clearInterval(timer);
                         setCountdown(null);
 
-                        if (mainCanvasRef.current) {
-                            const snapUrl = mainCanvasRef.current.toDataURL("image/png");
-                            socket.emit("photobooth_add_strip_frame", { roomCode: room.code, frameUrl: snapUrl });
+                        // Only Player 1 uploads the snapshot to prevent duplicate frames on Auto sequence
+                        if (room.players[0]?.id === _myId) {
+                            const snapUrl = getCompressedSnapshot();
+                            if (snapUrl) {
+                                socket.emit("photobooth_add_strip_frame", { roomCode: room.code, frameUrl: snapUrl });
+                            }
                         }
 
                         photoCount += 1;
@@ -459,7 +462,7 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
             socket.off("photobooth_sequence_started", handleSequenceStarted);
             socket.off("photobooth_strip_frame_added", handleStripFrameAdded);
         };
-    }, [room.code]);
+    }, [room.code, room.players, _myId]);
 
     // Render Photostrip to Export Canvas Whenever Captured Photos Update
     useEffect(() => {
@@ -546,11 +549,39 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
         });
     }, [capturedPhotos, room.code]);
 
-    const changeBackground = (url: string) => {
-        socket.emit("photobooth_change_bg", { roomCode: room.code, bgUrl: url });
+    const changeBackground = (urlOrColor: string) => {
+        socket.emit("photobooth_change_bg", { roomCode: room.code, bgUrl: urlOrColor });
+    };
+
+    const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+
+        const reader = new FileReader();
+        reader.onload = (event) => {
+            const base64 = event.target?.result as string;
+            const img = new Image();
+            img.onload = () => {
+                const canvas = document.createElement("canvas");
+                canvas.width = 1280;
+                canvas.height = 720;
+                const ctx = canvas.getContext("2d");
+                if (ctx) {
+                    ctx.fillStyle = "#000";
+                    ctx.fillRect(0, 0, 1280, 720);
+                    drawAspectCover(ctx, img, 1280, 720);
+                    const compressedBg = canvas.toDataURL("image/jpeg", 0.7);
+                    changeBackground(compressedBg);
+                }
+            };
+            img.src = base64;
+        };
+        reader.readAsDataURL(file);
+        e.target.value = "";
     };
 
     const startPhotoSequence = () => {
+        socket.emit("photobooth_clear_strip", { roomCode: room.code });
         socket.emit("photobooth_start_sequence", { roomCode: room.code });
     };
 
@@ -563,7 +594,7 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
     };
 
     return (
-        <div className="flex flex-col h-screen w-screen bg-gradient-to-br from-pink-100 via-purple-100 to-pink-200 text-slate-800 overflow-hidden font-sans">
+        <div className="flex flex-col h-[100dvh] w-screen bg-gradient-to-br from-pink-100 via-purple-100 to-pink-200 text-slate-800 overflow-hidden font-sans">
             <video ref={localVideoRef} autoPlay playsInline muted className="hidden" />
             <video ref={remoteVideoRef} autoPlay playsInline className="hidden" />
 
@@ -571,16 +602,16 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
             <header className="p-2 sm:p-4 bg-white/80 backdrop-blur-md border-b border-pink-200 flex justify-between items-center shrink-0 z-20 shadow-sm">
                 <div className="flex items-center gap-2 sm:gap-3">
                     <span className="text-xl sm:text-2xl animate-bounce">📸</span>
-                    <div>
+                    <div className="hidden sm:block">
                         <h1 className="text-sm sm:text-lg font-extrabold bg-gradient-to-r from-pink-500 to-purple-600 bg-clip-text text-transparent">
                             Cute Photo Booth
                         </h1>
                         <p className="text-[10px] sm:text-xs text-purple-500 font-medium">
                             {!isSegmenterReady
-                                ? "Loading AI Segmentation..."
+                                ? "Loading AI..."
                                 : isConnected
-                                    ? "Connected & Cutouts Active"
-                                    : "Connecting Stream..."}
+                                    ? "Connected"
+                                    : "Connecting..."}
                         </p>
                     </div>
                 </div>
@@ -588,32 +619,37 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
                 <div className="flex items-center gap-1.5 sm:gap-2">
                     <button
                         onClick={captureCurrentCanvasToStrip}
-                        className="bg-pink-500 hover:bg-pink-600 text-white font-bold px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-2xl transition shadow-md shadow-pink-300 text-xs sm:text-sm active:scale-95"
+                        className="bg-pink-500 hover:bg-pink-600 text-white font-bold px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-2xl transition shadow-md shadow-pink-300 text-xs sm:text-sm active:scale-95 whitespace-nowrap"
                     >
                         📷 Snap
                     </button>
                     <button
                         onClick={startPhotoSequence}
                         disabled={countdown !== null}
-                        className="bg-purple-500 hover:bg-purple-600 disabled:opacity-50 text-white font-bold px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-2xl transition shadow-md shadow-purple-300 text-xs sm:text-sm active:scale-95"
+                        className="bg-purple-500 hover:bg-purple-600 disabled:opacity-50 text-white font-bold px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-2xl transition shadow-md shadow-purple-300 text-xs sm:text-sm active:scale-95 whitespace-nowrap"
                     >
                         📸 Auto 3
                     </button>
                     <button
                         onClick={() => socket.emit("return_lobby", room.code)}
-                        className="bg-pink-100 hover:bg-pink-200 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-2xl text-xs font-bold text-pink-600 transition"
+                        className="bg-pink-100 hover:bg-pink-200 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-2xl text-xs font-bold text-pink-600 transition whitespace-nowrap"
                     >
                         Exit
                     </button>
                 </div>
             </header>
 
-            {/* Main Area */}
-            <main className="flex-1 flex flex-col md:flex-row p-2 sm:p-4 gap-3 sm:gap-4 overflow-hidden min-h-0">
+            {/* Main Area - Dynamic Flex Row/Col based on orientation & device size */}
+            <main className="flex-1 flex flex-col landscape:flex-row md:flex-row p-2 sm:p-4 gap-3 sm:gap-4 overflow-hidden min-h-0 w-full">
+
                 {/* Canvas View Area */}
-                <div className="flex-1 flex flex-col items-center justify-center min-h-0">
-                    <div className="relative w-full h-full max-h-[50vh] md:max-h-[75vh] aspect-video bg-white rounded-3xl border-4 border-pink-300 overflow-hidden shadow-xl flex items-center justify-center">
-                        <canvas ref={mainCanvasRef} width={1280} height={720} className="w-full h-full object-cover" />
+                <div className="flex-1 flex flex-col items-center justify-center min-h-0 w-full h-full relative">
+                    <div className="relative w-full h-full bg-white rounded-2xl sm:rounded-3xl border-2 sm:border-4 border-pink-300 overflow-hidden shadow-xl flex items-center justify-center min-h-[30vh]">
+                        {/* 
+                            Changed object-cover to object-contain so it naturally letterboxes 
+                            without getting cut off or distorting the UI on weird mobile aspect ratios. 
+                        */}
+                        <canvas ref={mainCanvasRef} width={1280} height={720} className="w-full h-full object-contain bg-slate-900/5" />
 
                         {countdown !== null && (
                             <div className="absolute inset-0 bg-purple-900/30 backdrop-blur-xs flex items-center justify-center z-20">
@@ -625,50 +661,58 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
                     </div>
 
                     {/* Background Selector */}
-                    <div className="mt-2 sm:mt-3 w-full overflow-x-auto flex items-center gap-2 bg-white/80 p-2 rounded-2xl border border-pink-200 backdrop-blur-md shrink-0 shadow-sm">
-                        <span className="text-[10px] sm:text-xs font-bold text-purple-600 uppercase tracking-wider px-2 shrink-0">
+                    <div className="mt-2 sm:mt-3 w-full overflow-x-auto flex items-center justify-center sm:justify-start gap-2 sm:gap-4 bg-white/80 p-2 rounded-2xl border border-pink-200 backdrop-blur-md shrink-0 shadow-sm scrollbar-hide">
+                        <span className="hidden sm:inline-block text-[10px] sm:text-xs font-bold text-purple-600 uppercase tracking-wider px-2 shrink-0">
                             Theme:
                         </span>
-                        {PRESET_BACKGROUNDS.map((bg) => (
-                            <button
-                                key={bg.label}
-                                onClick={() => changeBackground(bg.url)}
-                                className={`px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-xl text-[11px] sm:text-xs font-bold shrink-0 transition ${selectedBg === bg.url
-                                    ? "bg-gradient-to-r from-pink-500 to-purple-500 text-white shadow-sm"
-                                    : "bg-purple-50 hover:bg-purple-100 text-purple-600"
-                                    }`}
-                            >
-                                {bg.label}
-                            </button>
-                        ))}
+
+                        <label className="flex items-center gap-1.5 sm:gap-2 cursor-pointer bg-purple-50 hover:bg-purple-100 text-purple-600 px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-bold transition whitespace-nowrap">
+                            <span>🎨 Color</span>
+                            <input
+                                type="color"
+                                value={selectedBg.startsWith("#") ? selectedBg : "#f3e8ff"}
+                                onChange={(e) => changeBackground(e.target.value)}
+                                className="w-5 h-5 sm:w-6 sm:h-6 p-0 border-0 rounded cursor-pointer"
+                            />
+                        </label>
+
+                        <label className="flex items-center gap-1.5 sm:gap-2 cursor-pointer bg-purple-50 hover:bg-purple-100 text-purple-600 px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-bold transition whitespace-nowrap">
+                            <span>🖼️ Upload</span>
+                            <input
+                                type="file"
+                                accept="image/*"
+                                onChange={handleFileUpload}
+                                className="hidden"
+                            />
+                        </label>
                     </div>
                 </div>
 
-                {/* Sidebar Photostrip (Vertical on desktop, Horizontal tray on mobile) */}
-                <aside className="w-full md:w-80 bg-white/90 border-2 border-pink-200 rounded-3xl p-3 sm:p-4 flex flex-col shrink-0 shadow-xl h-auto md:h-full min-h-0">
+                {/* Sidebar Photostrip */}
+                <aside className="w-full landscape:w-64 md:w-80 bg-white/90 border-2 border-pink-200 rounded-2xl sm:rounded-3xl p-2 sm:p-4 flex flex-col shrink-0 shadow-xl h-auto landscape:h-full md:h-full min-h-0">
                     <h2 className="text-xs sm:text-sm font-extrabold text-purple-600 uppercase tracking-wider mb-2 flex items-center justify-between shrink-0">
-                        <span>🎀 Photo Strip</span>
+                        <span>🎀 Strip</span>
                         <span className="text-xs text-pink-500 font-mono font-bold">{capturedPhotos.length}/3</span>
                     </h2>
 
-                    <div className="flex-1 bg-pink-50/50 rounded-2xl p-2 sm:p-3 border-2 border-pink-200 overflow-x-auto md:overflow-y-auto flex flex-row md:flex-col items-center gap-2 sm:gap-3 shadow-inner min-h-0">
-                        {[0, 1, 2, 3].map((idx) => {
+                    <div className="flex-1 bg-pink-50/50 rounded-xl sm:rounded-2xl p-2 border-2 border-pink-200 overflow-x-auto landscape:overflow-y-auto md:overflow-y-auto flex flex-row landscape:flex-col md:flex-col items-center gap-2 sm:gap-3 shadow-inner min-h-0 scrollbar-hide">
+                        {[0, 1, 2].map((idx) => {
                             const photo = capturedPhotos[idx];
                             return (
                                 <div
                                     key={idx}
-                                    className="relative w-28 sm:w-36 md:w-full aspect-video rounded-xl overflow-hidden border-2 border-pink-300 bg-white shadow-sm shrink-0 flex items-center justify-center"
+                                    className="relative w-24 sm:w-32 landscape:w-full md:w-full aspect-video rounded-lg sm:rounded-xl overflow-hidden border-2 border-pink-300 bg-white shadow-sm shrink-0 flex items-center justify-center"
                                 >
                                     {photo ? (
                                         <>
                                             <img src={photo} alt={`Snap ${idx + 1}`} className="w-full h-full object-cover" />
-                                            <span className="absolute bottom-1 right-1 bg-pink-500/80 text-white text-[8px] sm:text-[9px] px-1.5 py-0.5 rounded-full font-bold">
+                                            <span className="absolute bottom-1 right-1 bg-pink-500/80 text-white text-[8px] px-1.5 py-0.5 rounded-full font-bold">
                                                 #{idx + 1}
                                             </span>
                                         </>
                                     ) : (
                                         <div className="flex flex-col items-center justify-center text-pink-300 space-y-1">
-                                            <span className="text-[10px] sm:text-xs font-bold tracking-wider">
+                                            <span className="text-[9px] sm:text-[10px] font-bold tracking-wider">
                                                 ✨ SNAP #{idx + 1} ✨
                                             </span>
                                         </div>
@@ -677,12 +721,12 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
                             );
                         })}
 
-                        <div className="hidden md:block mt-auto pt-3 text-center w-full border-t border-pink-200 shrink-0">
+                        <div className="hidden landscape:block md:block mt-auto pt-3 text-center w-full border-t border-pink-200 shrink-0">
                             <p className="font-bold text-xs text-purple-600 tracking-wide">
                                 ✨ PHOTO BOOTH ✨
                             </p>
                             <p className="text-[10px] text-pink-400 mt-0.5">
-                                {new Date().toLocaleDateString()} • Room: {room.code}
+                                {new Date().toLocaleDateString()}
                             </p>
                         </div>
                     </div>
@@ -692,9 +736,9 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
                     <button
                         onClick={downloadStrip}
                         disabled={capturedPhotos.length === 0}
-                        className="mt-2 sm:mt-3 w-full bg-gradient-to-r from-pink-500 to-purple-500 hover:from-pink-600 hover:to-purple-600 disabled:opacity-40 text-white font-extrabold py-2 rounded-2xl transition text-xs shadow-md shadow-pink-200 shrink-0 active:scale-95"
+                        className="mt-2 w-full bg-gradient-to-r from-pink-500 to-purple-500 hover:from-pink-600 hover:to-purple-600 disabled:opacity-40 text-white font-extrabold py-1.5 sm:py-2 rounded-xl sm:rounded-2xl transition text-xs shadow-md shadow-pink-200 shrink-0 active:scale-95"
                     >
-                        💖 Download Strip
+                        💖 Download
                     </button>
                 </aside>
             </main>

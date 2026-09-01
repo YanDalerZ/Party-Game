@@ -27,6 +27,7 @@ export type ShapeType = "CUBE" | "BARRIER_WIDE" | "PILLAR_TALL" | "DIAMOND" | "W
 
 export interface BoxObstacle {
     id: string;
+    playerId: string;
     shape: ShapeType;
     x: number;
     y: number;
@@ -666,49 +667,55 @@ export default function BoxDodgeGame({ room, myId }: Props) {
             ctx.lineTo(HALF_WIDTH, CANVAS_HEIGHT);
             ctx.stroke();
 
-            // --- Render Single Obstacle & Handle Collision ---
+            // --- Render Obstacles & Handle Collision Per Player ---
             if (gameState.status === "PLAYING" && gameState.boxes && gameState.boxes.length > 0) {
-                const box = gameState.boxes[0];
+                gameState.boxes.forEach((box) => {
+                    // Host calculates the Z axis movement for physics sync
+                    if (isHost) {
+                        box.z -= box.speed;
+                    }
 
-                if (isHost) {
-                    box.z -= box.speed;
-                }
+                    // Render and check lane 1
+                    if (player1 && box.playerId === player1.id) {
+                        draw3DShape(ctx, box, 0, HALF_WIDTH, CANVAS_HEIGHT);
 
-                draw3DShape(ctx, box, 0, HALF_WIDTH, CANVAS_HEIGHT);
-                if (player2) {
-                    draw3DShape(ctx, box, HALF_WIDTH, HALF_WIDTH, CANVAS_HEIGHT);
-                }
-
-                if (isHost && box.z <= 0.25) {
-                    if (p1Landmarks && player1) {
-                        if (checkSkeletonBoxCollision(p1Landmarks, box, true)) {
-                            sfx.playHit();
-                            triggerShake();
-                            socket.emit("dodge_box_hit", {
-                                roomCode: room.code,
-                                playerId: player1.id,
-                                boxId: box.id,
-                            });
+                        if (isHost && box.z <= 0.25) {
+                            if (p1Landmarks && checkSkeletonBoxCollision(p1Landmarks, box, true)) {
+                                sfx.playHit();
+                                triggerShake();
+                                socket.emit("dodge_box_hit", {
+                                    roomCode: room.code,
+                                    playerId: player1.id,
+                                    boxId: box.id,
+                                });
+                            }
                         }
                     }
-                    const p2Landmarks = player2?.id === myId ? localLandmarksRef.current : remoteLandmarksRef.current;
-                    if (p2Landmarks && player2) {
-                        if (checkSkeletonBoxCollision(p2Landmarks, box, true)) {
-                            sfx.playHit();
-                            triggerShake();
-                            socket.emit("dodge_box_hit", {
-                                roomCode: room.code,
-                                playerId: player2.id,
-                                boxId: box.id,
-                            });
+
+                    // Render and check lane 2
+                    if (player2 && box.playerId === player2.id) {
+                        draw3DShape(ctx, box, HALF_WIDTH, HALF_WIDTH, CANVAS_HEIGHT);
+
+                        if (isHost && box.z <= 0.25) {
+                            const p2Landmarks = player2.id === myId ? localLandmarksRef.current : remoteLandmarksRef.current;
+                            if (p2Landmarks && checkSkeletonBoxCollision(p2Landmarks, box, true)) {
+                                sfx.playHit();
+                                triggerShake();
+                                socket.emit("dodge_box_hit", {
+                                    roomCode: room.code,
+                                    playerId: player2.id,
+                                    boxId: box.id,
+                                });
+                            }
                         }
                     }
-                }
+                });
 
+                // Blast updated box states back to clients
                 if (isHost) {
                     socket.emit("dodge_update_boxes", {
                         roomCode: room.code,
-                        boxes: [box],
+                        boxes: gameState.boxes,
                     });
                 }
             }
@@ -745,7 +752,7 @@ export default function BoxDodgeGame({ room, myId }: Props) {
                     <span className="text-3xl animate-pulse">🔷</span>
                     <div>
                         <h1 className="text-xl font-black bg-gradient-to-r from-cyan-400 via-yellow-300 to-rose-500 bg-clip-text text-transparent">
-                            HOLE IN THE WALL 3D
+                            NEON DODGE 3D
                         </h1>
                         <p className="text-xs text-cyan-400 font-bold tracking-wider">
                             {!isModelsReady ? "INITIALIZING VISION AI..." : `SPEED: ${gameState.speedMultiplier.toFixed(2)}x`}
@@ -801,7 +808,7 @@ export default function BoxDodgeGame({ room, myId }: Props) {
                         <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-md flex flex-col items-center justify-center z-30 p-6 text-center">
                             <h2 className="text-4xl font-black text-cyan-400 tracking-wider mb-2">FULL BODY VISIBILITY MODE</h2>
                             <p className="text-slate-400 text-sm max-w-md mb-6">
-                                Stand back so your entire body is visible. Shapes will appear randomly across top, bottom, and side corners!
+                                Step back so your entire body is visible. Shapes will fly at you randomly—dodge them to survive!
                             </p>
                         </div>
                     )}
