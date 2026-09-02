@@ -511,7 +511,7 @@ export default function PhotoBooth({ room, myId: _myId }: Props) {
             ctx.fillStyle = "#a855f7";
             ctx.font = "bold 22px cursive, sans-serif";
             ctx.textAlign = "center";
-            ctx.fillText("✨ Co-Presence Photo Booth ✨", canvas.width / 2, footerY + 25);
+            ctx.fillText("✨ Online Photobooth ✨", canvas.width / 2, footerY + 25);
 
             ctx.fillStyle = "#ec4899";
             ctx.font = "12px sans-serif";
