@@ -15,14 +15,18 @@ import {
     PREVIEW_W,
     PREVIEW_H,
     composeScene,
+    planScene,
     writeMask,
     applyFilter,
     renderStrip,
+    renderStripBase,
+    renderStripItems,
     hitTest,
     defaultDesign,
     getXf,
     canvasToBlob,
 } from "./photoboothUtils";
+import { GpuCompositor } from "./gpuCompositor";
 
 interface Player {
     id: string;
@@ -42,14 +46,13 @@ interface Props {
 }
 
 type Shot = { canvas: HTMLCanvasElement; url: string };
-type SegSlot = { seg: ImageSegmenter | null; input: HTMLCanvasElement; lastTs: number; prev: Float32Array | null };
 type Panel = "room" | "front" | "pose" | null;
 
 // Multiclass model gives soft edges around hair and shoulders; confidenceMasks[0] is "background".
 const MODEL_URL =
     "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite";
 const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm";
-const LIVE_SEG_W = 320; // live preview mask width (fast)
+const LIVE_SEG_W = 384; // live mask input width (the model works at 256 px anyway)
 const HQ_SEG_W = 720; // captured shot mask width (sharper edges)
 
 const BACKDROP_COLORS = ["#FFE9EF", "#FFD66B", "#8EDCC8", "#C9B8FF", "#BFE3FF", "#3A1C3F"];
@@ -59,8 +62,9 @@ const STICKERS = ["💖", "💕", "💘", "💌", "🫶", "🥰", "💋", "🌸"
 
 const newId = () => Math.random().toString(36).slice(2, 10);
 
-async function createSegmenter(resolver: any, mode: "VIDEO" | "IMAGE") {
+async function createSegmenter(resolver: any, mode: "VIDEO" | "IMAGE", canvas?: HTMLCanvasElement) {
     const opts = (delegate: "GPU" | "CPU") => ({
+        ...(canvas ? { canvas } : {}),
         baseOptions: { modelAssetPath: MODEL_URL, delegate },
         runningMode: mode,
         outputConfidenceMasks: true,
@@ -72,8 +76,6 @@ async function createSegmenter(resolver: any, mode: "VIDEO" | "IMAGE") {
         return await ImageSegmenter.createFromOptions(resolver, opts("CPU"));
     }
 }
-
-const newSlot = (): SegSlot => ({ seg: null, input: document.createElement("canvas"), lastTs: 0, prev: null });
 
 export default function PhotoBooth({ room, myId }: Props) {
     const roomCode = room.code;
@@ -89,14 +91,14 @@ export default function PhotoBooth({ room, myId }: Props) {
     const pcRef = useRef<RTCPeerConnection | null>(null);
     const localStreamRef = useRef<MediaStream | null>(null);
 
-    const localSeg = useRef<SegSlot>(newSlot());
-    const remoteSeg = useRef<SegSlot>(newSlot());
+    // One live segmenter + the compositor share the preview canvas's WebGL2 context,
+    // so masks stay on the GPU. A separate IMAGE-mode segmenter makes the HD still masks.
+    const gpuRef = useRef<GpuCompositor | null>(null);
+    const liveSegRef = useRef<ImageSegmenter | null>(null);
+    const liveTsRef = useRef(0);
+    const segInputs = useRef<Record<string, HTMLCanvasElement>>({});
     const hqSegRef = useRef<ImageSegmenter | null>(null);
-    const localMask = useRef<HTMLCanvasElement>(document.createElement("canvas"));
-    const remoteMask = useRef<HTMLCanvasElement>(document.createElement("canvas"));
-    const localMaskOk = useRef(false);
-    const remoteMaskOk = useRef(false);
-    const previewWork = useRef<Record<string, HTMLCanvasElement>>({});
+    const editorOpenRef = useRef(false);
 
     const initialScene: SceneState = { bgMode: "color", bgColor: "#FFE9EF", roomOwnerId: null, frontId: null, xf: {} };
     const sceneRef = useRef<SceneState>(initialScene);
@@ -144,20 +146,18 @@ export default function PhotoBooth({ room, myId }: Props) {
         }
     }, []);
 
-    // ---- 1. Segmenters (one per live stream + one for HD stills) ----
+    // ---- 1. GPU compositor + segmenters ----
     useEffect(() => {
         let alive = true;
+        const canvas = previewRef.current;
+        if (canvas && !gpuRef.current) gpuRef.current = GpuCompositor.create(canvas);
         (async () => {
             try {
                 const resolver = await FilesetResolver.forVisionTasks(WASM_URL);
-                const [a, b] = await Promise.all([createSegmenter(resolver, "VIDEO"), createSegmenter(resolver, "VIDEO")]);
-                if (!alive) {
-                    a.close();
-                    b.close();
-                    return;
-                }
-                localSeg.current.seg = a;
-                remoteSeg.current.seg = b;
+                // Bind the live segmenter to the preview canvas => its masks are textures in our context.
+                const live = await createSegmenter(resolver, "VIDEO", gpuRef.current ? canvas! : undefined);
+                if (!alive) return live.close();
+                liveSegRef.current = live;
                 setAiReady(true);
                 const hq = await createSegmenter(resolver, "IMAGE");
                 if (alive) hqSegRef.current = hq;
@@ -168,12 +168,12 @@ export default function PhotoBooth({ room, myId }: Props) {
         })();
         return () => {
             alive = false;
-            localSeg.current.seg?.close();
-            remoteSeg.current.seg?.close();
+            liveSegRef.current?.close();
             hqSegRef.current?.close();
-            localSeg.current.seg = null;
-            remoteSeg.current.seg = null;
+            liveSegRef.current = null;
             hqSegRef.current = null;
+            gpuRef.current?.dispose();
+            gpuRef.current = null;
         };
     }, []);
 
@@ -205,7 +205,13 @@ export default function PhotoBooth({ room, myId }: Props) {
                     if (sender.track?.kind !== "video") return;
                     const params = sender.getParameters();
                     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-                    params.encodings[0].maxBitrate = 2_500_000;
+                    // Keep the camera at 1080p for HD stills, but send the live call at ~720p.
+                    // Encoding 1080p in real time is one of the biggest causes of lag on phones.
+                    const st = sender.track.getSettings();
+                    const shortSide = Math.min(st.width || 720, st.height || 720);
+                    params.encodings[0].scaleResolutionDownBy = Math.max(1, shortSide / 720);
+                    params.encodings[0].maxBitrate = 1_800_000;
+                    params.encodings[0].maxFramerate = 30;
                     sender.setParameters(params).catch(() => { });
                 });
 
@@ -297,62 +303,67 @@ export default function PhotoBooth({ room, myId }: Props) {
         };
     }, [roomCode]);
 
-    // ---- segmentation helper (live) ----
-    const runLiveSeg = (slot: SegSlot, video: HTMLVideoElement, out: HTMLCanvasElement): boolean => {
-        if (!slot.seg) return false;
-        const sw = video.videoWidth;
-        const sh = video.videoHeight;
-        const tw = Math.min(LIVE_SEG_W, sw);
-        const th = Math.max(1, Math.round((tw * sh) / sw));
-        if (slot.input.width !== tw || slot.input.height !== th) {
-            slot.input.width = tw;
-            slot.input.height = th;
-            slot.prev = null;
-        }
-        slot.input.getContext("2d")!.drawImage(video, 0, 0, tw, th);
-        const ts = Math.max(performance.now(), slot.lastTs + 1);
-        slot.lastTs = ts;
-        let ok = false;
-        try {
-            slot.seg.segmentForVideo(slot.input, ts, (res) => {
-                const m = res.confidenceMasks?.[0];
-                if (!m) return;
-                slot.prev = writeMask(m.getAsFloat32Array(), m.width, m.height, out, slot.prev ?? new Float32Array(0));
-                ok = true;
-            });
-        } catch {
-            /* skip this frame */
-        }
-        return ok;
-    };
-
-    // ---- 3. Live preview loop ----
+    // ---- 3. Live preview loop (all on the GPU) ----
     useEffect(() => {
         let raf = 0;
-        let lastSeg = 0;
-        const loop = (t: number) => {
+        let frameNo = 0;
+        let ema = 16; // smoothed ms spent per frame
+
+        const segment = (id: string, video: HTMLVideoElement) => {
+            const seg = liveSegRef.current;
+            const gpu = gpuRef.current;
+            if (!seg || !gpu) return;
+            // Downscale first: a small input means a small mask and almost no GPU work.
+            const tw = Math.min(LIVE_SEG_W, video.videoWidth);
+            const th = Math.max(1, Math.round((tw * video.videoHeight) / video.videoWidth));
+            const inp = (segInputs.current[id] ??= document.createElement("canvas"));
+            if (inp.width !== tw || inp.height !== th) {
+                inp.width = tw;
+                inp.height = th;
+            }
+            inp.getContext("2d")!.drawImage(video, 0, 0, tw, th);
+            const ts = Math.max(performance.now(), liveTsRef.current + 1);
+            liveTsRef.current = ts;
+            try {
+                seg.segmentForVideo(inp, ts, (res) => {
+                    const m = res.confidenceMasks?.[0];
+                    if (m) gpu.updateMask(id, m.getAsWebGLTexture(), m.width, m.height, true);
+                });
+            } catch {
+                /* skip this frame */
+            }
+        };
+
+        const loop = () => {
             raf = requestAnimationFrame(loop);
-            const canvas = previewRef.current;
-            const ctx = canvas?.getContext("2d");
-            if (!canvas || !ctx) return;
-            const doSeg = t - lastSeg > 30;
-            if (doSeg) lastSeg = t;
+            const gpu = gpuRef.current;
+            if (!gpu || editorOpenRef.current) return; // pause while decorating
+            const t0 = performance.now();
+            frameNo++;
 
             const me = myIdRef.current;
             const other = idsRef.current.find((id) => id !== me);
-            const src: Record<string, LayerSrc | undefined> = {};
-
+            const dims: Record<string, { w: number; h: number }> = {};
+            // When the device is struggling, segment the two people on alternate frames.
+            const heavy = ema > 22;
             const lv = localVideoRef.current;
             if (lv && lv.readyState >= 2 && lv.videoWidth) {
-                if (doSeg && runLiveSeg(localSeg.current, lv, localMask.current)) localMaskOk.current = true;
-                src[me] = { frame: lv, mask: localMaskOk.current ? localMask.current : null, w: lv.videoWidth, h: lv.videoHeight };
+                if (!heavy || frameNo % 2 === 0) segment(me, lv);
+                gpu.uploadVideo(me, lv);
+                dims[me] = { w: lv.videoWidth, h: lv.videoHeight };
             }
             const rv = remoteVideoRef.current;
             if (other && rv && rv.readyState >= 2 && rv.videoWidth) {
-                if (doSeg && runLiveSeg(remoteSeg.current, rv, remoteMask.current)) remoteMaskOk.current = true;
-                src[other] = { frame: rv, mask: remoteMaskOk.current ? remoteMask.current : null, w: rv.videoWidth, h: rv.videoHeight };
+                if (!heavy || frameNo % 2 === 1) segment(other, rv);
+                gpu.uploadVideo(other, rv);
+                dims[other] = { w: rv.videoWidth, h: rv.videoHeight };
             }
-            composeScene(ctx, canvas.width, canvas.height, sceneRef.current, idsRef.current, src, bgImgRef.current, previewWork.current);
+
+            const bg = bgImgRef.current;
+            gpu.setBackgroundImage(sceneRef.current.bgMode === "image" ? bg : null);
+            const plan = planScene(sceneRef.current, idsRef.current, dims, bg ? { w: bg.naturalWidth, h: bg.naturalHeight } : null, PREVIEW_W, PREVIEW_H);
+            gpu.render(plan, sceneRef.current.bgColor, PREVIEW_W, PREVIEW_H);
+            ema = ema * 0.9 + (performance.now() - t0) * 0.1;
         };
         raf = requestAnimationFrame(loop);
         return () => cancelAnimationFrame(raf);
@@ -365,7 +376,9 @@ export default function PhotoBooth({ room, myId }: Props) {
             return;
         }
         const img = new Image();
-        img.onload = () => (bgImgRef.current = img);
+        img.onload = () => {
+            bgImgRef.current = img;
+        };
         img.src = bgImageUrl;
     }, [bgImageUrl]);
 
@@ -403,8 +416,9 @@ export default function PhotoBooth({ room, myId }: Props) {
                 console.warn("HD mask failed, using live mask", e);
             }
         }
-        if (!mask && localMaskOk.current) {
-            mask = (await (await canvasToBlob(localMask.current, "image/png"))?.arrayBuffer()) ?? null;
+        if (!mask) {
+            const live = gpuRef.current?.readMask(myIdRef.current);
+            if (live) mask = (await (await canvasToBlob(live, "image/png"))?.arrayBuffer()) ?? null;
         }
         const frameBlob = await canvasToBlob(fc, "image/jpeg", 0.92);
         if (!frameBlob) return;
@@ -529,6 +543,8 @@ export default function PhotoBooth({ room, myId }: Props) {
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [roomCode]);
+
+    editorOpenRef.current = editorOpen;
 
     // Open the decorator for both partners as soon as the strip is full.
     const prevFilled = useRef(0);
@@ -915,19 +931,20 @@ function StripEditor({
     const [fontsTick, setFontsTick] = useState(0);
     const dateText = useMemo(() => new Date().toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }), []);
 
-    // Filtered photos at 2× strip size so the download stays crisp.
+    // Filtered photos are cached: 1× for the on-screen preview, 2× only when saving.
     const cache = useMemo(() => new Map<string, HTMLCanvasElement>(), [shots]);
-    const getPhoto = (i: number, filter: FilterId = design.filter) => {
+    const getPhoto = (i: number, scale = 1, filter: FilterId = design.filter) => {
         const s = shots[i];
         if (!s) return null;
-        const key = `${i}:${filter}`;
+        const key = `${i}:${filter}:${scale}`;
         let c = cache.get(key);
         if (!c) {
-            c = applyFilter(s.canvas, filter, STRIP.PH_W * 2, STRIP.PH_H * 2);
+            c = applyFilter(s.canvas, filter, STRIP.PH_W * scale, STRIP.PH_H * scale);
             cache.set(key, c);
         }
         return c;
     };
+    const baseRef = useRef<HTMLCanvasElement | null>(null);
 
     const filterThumbs = useMemo(() => {
         const first = shots.find(Boolean);
@@ -945,13 +962,25 @@ function StripEditor({
             .then(() => setFontsTick((t) => t + 1));
     }, []);
 
+    // Static layer: only rebuilt when photos, filter, colors, pattern or caption change.
+    const [baseTick, setBaseTick] = useState(0);
     useEffect(() => {
-        const c = canvasRef.current;
-        const ctx = c?.getContext("2d");
-        if (!c || !ctx) return;
-        renderStrip(ctx, (i) => getPhoto(i), design, dateText, selectedId);
+        const b = (baseRef.current ??= document.createElement("canvas"));
+        b.width = STRIP.W;
+        b.height = STRIP.H;
+        renderStripBase(b.getContext("2d")!, (i) => getPhoto(i), design, dateText);
+        setBaseTick((t) => t + 1);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [shots, design, selectedId, fontsTick, dateText]);
+    }, [shots, design.filter, design.frameColor, design.inkColor, design.pattern, design.caption, fontsTick, dateText]);
+
+    // Moving layer: stickers and words, redrawn on every drag move (cheap).
+    useEffect(() => {
+        const ctx = canvasRef.current?.getContext("2d");
+        if (!ctx || !baseRef.current) return;
+        ctx.clearRect(0, 0, STRIP.W, STRIP.H);
+        ctx.drawImage(baseRef.current, 0, 0);
+        renderStripItems(ctx, design.items, selectedId);
+    }, [design.items, selectedId, baseTick]);
 
     const selected = design.items.find((it) => it.id === selectedId) ?? null;
 
@@ -1006,7 +1035,7 @@ function StripEditor({
         c.height = STRIP.H * 2;
         const ctx = c.getContext("2d")!;
         ctx.scale(2, 2);
-        renderStrip(ctx, (i) => getPhoto(i), design, dateText, null);
+        renderStrip(ctx, (i) => getPhoto(i, 2), design, dateText, null);
         const blob = await canvasToBlob(c, "image/png");
         if (!blob) return;
         const name = `photostrip-${new Date().toISOString().slice(0, 10)}.png`;

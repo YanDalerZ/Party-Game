@@ -79,7 +79,13 @@ export function getXf(scene: SceneState, ids: string[], id: string): Xf {
     return { x: ids.length < 2 ? 0 : idx === 0 ? -0.17 : 0.17, s: 1 };
 }
 
-type Rect = { x: number; y: number; w: number; h: number };
+export type Rect = { x: number; y: number; w: number; h: number };
+type Dims = { w: number; h: number };
+
+export interface ScenePlan {
+    bg: { kind: "color" } | { kind: "image"; rect: Rect } | { kind: "video"; id: string; rect: Rect };
+    layers: { id: string; rect: Rect }[]; // back to front, all mirrored + masked
+}
 
 function coverRect(sw: number, sh: number, W: number, H: number): Rect {
     const scale = Math.max(W / sw, H / sh);
@@ -92,6 +98,41 @@ function personRect(sw: number, sh: number, W: number, H: number, xf: Xf): Rect 
     const h = H * xf.s;
     const w = h * (sw / sh);
     return { x: W / 2 + xf.x * W - w / 2, y: H - h, w, h };
+}
+
+/**
+ * One layout plan used by BOTH the GPU live preview and the saved HD shots,
+ * so what you see while posing is exactly what gets captured.
+ *  - backdrop: the room owner's real camera, an uploaded image, or a color
+ *  - then the person at the back, then the person in front
+ * The room owner is already "in" the backdrop; if they are in front,
+ * their cut-out is drawn again on top so they stand in front of their partner.
+ */
+export function planScene(
+    scene: SceneState,
+    ids: string[],
+    dims: Record<string, Dims | undefined>,
+    bgImg: Dims | null,
+    W: number,
+    H: number
+): ScenePlan {
+    const owner = scene.bgMode === "room" ? scene.roomOwnerId : null;
+    const ownerDims = owner ? dims[owner] : undefined;
+    let bg: ScenePlan["bg"] = { kind: "color" };
+    if (owner && ownerDims) bg = { kind: "video", id: owner, rect: coverRect(ownerDims.w, ownerDims.h, W, H) };
+    else if (scene.bgMode === "image" && bgImg && bgImg.w) bg = { kind: "image", rect: coverRect(bgImg.w, bgImg.h, W, H) };
+
+    const present = ids.filter((id) => dims[id]);
+    const front = scene.frontId && present.includes(scene.frontId) ? scene.frontId : present[0];
+    const order = [...present.filter((id) => id !== front), front].filter(Boolean) as string[];
+    const layers: ScenePlan["layers"] = [];
+    for (const id of order) {
+        const d = dims[id]!;
+        const isOwner = !!ownerDims && id === owner;
+        if (isOwner && id !== front) continue;
+        layers.push({ id, rect: isOwner ? coverRect(d.w, d.h, W, H) : personRect(d.w, d.h, W, H, getXf(scene, ids, id)) });
+    }
+    return { bg, layers };
 }
 
 // Selfie-style: every person is mirrored inside their own rect, on both screens.
@@ -125,14 +166,7 @@ function makeCutout(s: LayerSrc, r: Rect, c: HTMLCanvasElement): HTMLCanvasEleme
     return c;
 }
 
-/**
- * Draws the shared scene:
- *  1. backdrop: the room owner's real camera frame, an uploaded image, or a color
- *  2. the person at the back
- *  3. the person in front
- * The room owner is already "in" the backdrop; if they are chosen to be in front,
- * their cut-out is drawn again on top so they stand in front of their partner.
- */
+/** CPU composite, used once per saved shot (not per frame). */
 export function composeScene(
     ctx: CanvasRenderingContext2D,
     W: number,
@@ -143,35 +177,24 @@ export function composeScene(
     bgImg: HTMLImageElement | null,
     work: Record<string, HTMLCanvasElement>
 ) {
+    const dims: Record<string, Dims | undefined> = {};
+    for (const id of Object.keys(src)) if (src[id]) dims[id] = { w: src[id]!.w, h: src[id]!.h };
+    const plan = planScene(scene, ids, dims, bgImg ? { w: bgImg.naturalWidth, h: bgImg.naturalHeight } : null, W, H);
+
     ctx.save();
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     ctx.fillStyle = scene.bgColor || "#FFE9EF";
     ctx.fillRect(0, 0, W, H);
+    if (plan.bg.kind === "video") drawMirrored(ctx, src[plan.bg.id]!.frame, plan.bg.rect);
+    else if (plan.bg.kind === "image" && bgImg) ctx.drawImage(bgImg, plan.bg.rect.x, plan.bg.rect.y, plan.bg.rect.w, plan.bg.rect.h);
 
-    const owner = scene.bgMode === "room" ? scene.roomOwnerId : null;
-    const ownerSrc = owner ? src[owner] : undefined;
-
-    if (owner && ownerSrc) {
-        drawMirrored(ctx, ownerSrc.frame, coverRect(ownerSrc.w, ownerSrc.h, W, H));
-    } else if (scene.bgMode === "image" && bgImg && bgImg.naturalWidth) {
-        const r = coverRect(bgImg.naturalWidth, bgImg.naturalHeight, W, H);
-        ctx.drawImage(bgImg, r.x, r.y, r.w, r.h);
-    }
-
-    const present = ids.filter((id) => src[id]);
-    const front = scene.frontId && present.includes(scene.frontId) ? scene.frontId : present[0];
-    const order = [...present.filter((id) => id !== front), front].filter(Boolean) as string[];
-
-    for (const id of order) {
+    for (const { id, rect } of plan.layers) {
         const s = src[id]!;
-        const isOwner = !!ownerSrc && id === owner;
-        if (isOwner && id !== front) continue; // already part of the backdrop
-        const rect = isOwner ? coverRect(s.w, s.h, W, H) : personRect(s.w, s.h, W, H, getXf(scene, ids, id));
         if (!work[id]) work[id] = document.createElement("canvas");
         const cut = makeCutout(s, rect, work[id]);
         if (cut) drawMirrored(ctx, cut, rect);
-        else if (!isOwner) drawMirrored(ctx, s.frame, rect); // AI still loading: show the raw camera
+        else if (!(plan.bg.kind === "video" && plan.bg.id === id)) drawMirrored(ctx, s.frame, rect);
     }
     ctx.restore();
 }
@@ -339,43 +362,51 @@ export function slotRect(i: number) {
     return { x: STRIP.PAD, y: STRIP.PAD + i * (STRIP.PH_H + STRIP.GAP), w: STRIP.PH_W, h: STRIP.PH_H };
 }
 
-export function renderStrip(
+const patternCache = new Map<string, HTMLCanvasElement>();
+function patternTile(kind: "dots" | "hearts", ink: string) {
+    const key = kind + ink;
+    let t = patternCache.get(key);
+    if (t) return t;
+    t = document.createElement("canvas");
+    t.width = 80;
+    t.height = 80;
+    const c = t.getContext("2d")!;
+    c.fillStyle = ink;
+    c.globalAlpha = 0.14;
+    c.textAlign = "center";
+    c.textBaseline = "middle";
+    c.font = `700 22px Fredoka, sans-serif`;
+    for (const [x, y] of [[0, 0], [80, 0], [0, 80], [80, 80], [40, 40]]) {
+        if (kind === "dots") {
+            c.beginPath();
+            c.arc(x, y, 4.5, 0, Math.PI * 2);
+            c.fill();
+        } else c.fillText("♥", x, y);
+    }
+    patternCache.set(key, t);
+    return t;
+}
+
+/** Everything that doesn't move while dragging: paper, pattern, photos, caption. */
+export function renderStripBase(
     ctx: CanvasRenderingContext2D,
     getPhoto: (i: number) => CanvasImageSource | null,
     design: DesignState,
-    dateText: string,
-    selectedId: string | null
+    dateText: string
 ) {
     const { W, H, FOOT } = STRIP;
     ctx.save();
     ctx.clearRect(0, 0, W, H);
     ctx.fillStyle = design.frameColor;
     ctx.fillRect(0, 0, W, H);
-
-    // pattern
     if (design.pattern !== "none") {
-        ctx.globalAlpha = 0.14;
-        ctx.fillStyle = design.inkColor;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.font = `22px ${EMOJI_FONT}`;
-        const step = 40;
-        for (let y = 0, row = 0; y < H + step; y += step, row++) {
-            for (let x = row % 2 ? step / 2 : 0; x < W + step; x += step) {
-                if (design.pattern === "dots") {
-                    ctx.beginPath();
-                    ctx.arc(x, y, 4.5, 0, Math.PI * 2);
-                    ctx.fill();
-                } else {
-                    ctx.font = `700 22px Fredoka, sans-serif`;
-                    ctx.fillText("♥", x, y);
-                }
-            }
+        const pat = ctx.createPattern(patternTile(design.pattern, design.inkColor), "repeat");
+        if (pat) {
+            ctx.fillStyle = pat;
+            ctx.fillRect(0, 0, W, H);
         }
-        ctx.globalAlpha = 1;
     }
 
-    // photos
     for (let i = 0; i < STRIP_SLOTS; i++) {
         const r = slotRect(i);
         ctx.save();
@@ -405,7 +436,6 @@ export function renderStrip(
         ctx.restore();
     }
 
-    // footer
     const fy = H - FOOT;
     ctx.fillStyle = design.inkColor;
     ctx.textAlign = "center";
@@ -417,10 +447,13 @@ export function renderStrip(
     ctx.globalAlpha = 0.7;
     ctx.font = `600 26px Fredoka, sans-serif`;
     ctx.fillText(dateText, W / 2, fy + 170);
-    ctx.globalAlpha = 1;
+    ctx.restore();
+}
 
-    // stickers & words
-    for (const it of design.items) {
+/** Stickers and words — the only part redrawn while dragging. */
+export function renderStripItems(ctx: CanvasRenderingContext2D, items: DesignItem[], selectedId: string | null) {
+    const { W, H } = STRIP;
+    for (const it of items) {
         ctx.save();
         ctx.translate(it.x * W, it.y * H);
         ctx.rotate((it.rot * Math.PI) / 180);
@@ -444,7 +477,17 @@ export function renderStrip(
         }
         ctx.restore();
     }
-    ctx.restore();
+}
+
+export function renderStrip(
+    ctx: CanvasRenderingContext2D,
+    getPhoto: (i: number) => CanvasImageSource | null,
+    design: DesignState,
+    dateText: string,
+    selectedId: string | null
+) {
+    renderStripBase(ctx, getPhoto, design, dateText);
+    renderStripItems(ctx, design.items, selectedId);
 }
 
 export function canvasToBlob(c: HTMLCanvasElement, type: string, q?: number): Promise<Blob | null> {
