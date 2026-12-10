@@ -35,6 +35,8 @@ const io = new Server(server, {
         origin: "*",
         methods: ["GET", "POST"],
     },
+    // HD photo booth shots are sent as binary JPEG + mask; the default 1 MB cap is too small.
+    maxHttpBufferSize: 10_000_000,
 });
 
 const rooms: Record<string, Room> = {};
@@ -90,7 +92,7 @@ io.on("connection", (socket) => {
     registerWordChainHandlers(io, socket, rooms);
     registerBombDefusalHandlers(io, socket, rooms);
     registerDetectiveCaricatureHandlers(io, socket, rooms);
-    registerPhotoBoothHandlers(io, socket);
+    registerPhotoBoothHandlers(io, socket, rooms);
     registerBoxDodgeHandlers(io, socket, rooms);
 });
 
